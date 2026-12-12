@@ -9,6 +9,8 @@ export class ConflictModal extends Modal {
   private currentIndex = 0;
   private onResolve: ResolveCallback;
   private component: Component;
+  /** Called after the dialog closes, however it was closed. */
+  onClosed: (() => void) | null = null;
 
   constructor(app: App, conflicts: ConflictFile[], onResolve: ResolveCallback) {
     super(app);
@@ -25,6 +27,7 @@ export class ConflictModal extends Modal {
   onClose(): void {
     this.component.unload();
     this.contentEl.empty();
+    this.onClosed?.();
   }
 
   private renderCurrent(): void {

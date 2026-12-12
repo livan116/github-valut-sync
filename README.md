@@ -10,7 +10,7 @@ Git Sync saves your notes to a private repository in your own GitHub account and
 1. [Install the plugin](#installation) from Community Plugins.
 2. [Connect your GitHub account](#getting-started--connect-github) in the plugin settings. This takes one approval click in your browser.
 3. The plugin creates a private repo named after your vault and uploads your notes.
-4. To use the same notes on another device, [create an empty vault with the same name there](#adding-another-device-laptop-phone-tablet) and connect the same account.
+4. To use the same notes on another device, [create a vault with the same name there](#adding-another-device-laptop-phone-tablet) and connect the same account.
 
 Want to build the plugin from source or contribute? See [Build from Source](#build-from-source) near the end of this file.
 
@@ -33,8 +33,8 @@ Laptop   ──┘
 1. You connect your GitHub account once (in-browser, one approval click).
 2. The plugin auto-creates a **private repo** named after your vault.
 3. Every file save is automatically committed and pushed in the background.
-4. Every device pulls the latest changes when Obsidian opens.
-5. Conflicts are detected and shown with a side-by-side UI to resolve.
+4. Every device syncs when Obsidian opens and when you switch back to it.
+5. Edits to different parts of a note merge automatically; only edits to the same lines ask you to choose, in a side-by-side view.
 
 ---
 
@@ -43,7 +43,7 @@ Laptop   ──┘
 - **Works on all devices** — desktop and mobile via isomorphic-git (pure JS, no native binary)
 - **One GitHub account, multiple vaults** — each vault gets its own private repo
 - **Auto-sync** — changes push silently in the background after a short debounce
-- **Pull on open** — always up-to-date when you open Obsidian
+- **Sync on open and on return** — up to date when you open Obsidian or switch back to it on your phone
 - **Conflict resolution UI** — side-by-side view when two devices edit the same file
 - **Zero cost** — uses your own free GitHub repos, no server involved
 - **No data leaves your account** — all files go into your own private GitHub repo
@@ -127,12 +127,17 @@ Your browser will open automatically. If it doesn't, copy the URL manually.
 Back in Obsidian you'll see:
 
 ```
-Connected as @your-github-username. Vault syncing started!
+Created your-github-username/obsidian-<vault-name>. Syncing…
+Vault synced.
 ```
+
+(On a device joining an existing repo the first line says `Joined` instead of `Created`.)
 
 The plugin will:
 - **First device**: Create a new private repo named `obsidian-<your-vault-name>` and push all your files.
-- **Additional devices**: Detect the existing repo and clone it automatically.
+- **Additional devices**: Detect the existing repo and download it. Notes already in that vault are kept and merged in.
+
+If setup fails (for example the connection drops), the settings page shows **Retry setup** instead of pretending to be connected.
 
 ### Adding Another Device (laptop, phone, tablet)
 
@@ -140,16 +145,16 @@ The plugin picks the GitHub repo from the **vault name** (`obsidian-<vault-name>
 
 On the new device:
 
-1. **Create a new, empty vault** in Obsidian with the **same name** as the vault on your first device. Do **not** copy the vault folder over.
+1. **Create a new vault** in Obsidian with the **same name** as the vault on your first device. An empty vault is simplest; there's no need to copy the vault folder over.
 2. **Install the plugin** in that vault (see [Installation](#installation)). It's the same on every device, including mobile.
 3. Open **Settings** → **Git Sync** and follow Steps 1–3 above, using the **same GitHub account**.
-4. The plugin finds `obsidian-<vault-name>` on your account and clones it into the vault. Wait for the `Cloned repo: <you>/obsidian-<vault-name>` notice.
+4. The plugin finds `obsidian-<vault-name>` on your account and downloads it into the vault. Wait for the `Vault synced.` notice.
 
 Repeat for each additional device. Each device logs in on its own (the token in `data.json` is never synced).
 
 To confirm two devices use the same repo, compare the `github.com/<you>/obsidian-…` line shown in **Settings → Git Sync** on each device. Names that differ only by case, spaces, or punctuation (`My Notes` / `my-notes`) map to the **same** repo; a different word maps to a different repo and starts a separate sync.
 
-> **Why an empty vault?** The clone fails with a `CheckoutConflictError` if the vault already holds a file at the same path as a file in the repo, even when the contents are identical. Your files are left untouched and no sync starts. If the new device already has notes you want to keep, move them out of the vault, connect, then copy them back once the clone has finished. Copying back a file that already exists in the repo overwrites the repo's version on the next sync, so merge those by hand first.
+> **Already have notes on the new device?** That's fine. Notes that exist only on the device are uploaded, notes that exist only in the repo are downloaded, and identical notes are left alone. If the same note exists in both places with different content, you're asked which version to keep. The vault's settings folder (`.obsidian`) is never synced, so each device keeps its own settings, plugins and GitHub sign-in.
 
 ---
 ## Using the Plugin
@@ -160,10 +165,16 @@ Once connected, the plugin runs silently in the background:
 
 | Event | What happens |
 |---|---|
-| You save / edit a file | Changes are committed and pushed after 3 seconds of inactivity |
-| You open Obsidian | Latest changes are pulled from GitHub |
+| You save / edit a file | Changes are committed and pushed after 3 seconds of inactivity (adjustable) |
+| You open Obsidian | Local changes are sent and the latest changes are downloaded |
+| You switch away from Obsidian (e.g. on your phone) | Pending changes are pushed straight away |
+| You switch back after a minute or more | Latest changes are downloaded |
 | You close Obsidian | Any pending changes are flushed and pushed |
-| Two devices edit same file | Conflict modal appears next time you open Obsidian |
+| Two devices edit different parts of a file | Both edits are merged automatically |
+| Two devices edit the same lines | You choose which version to keep (see [Resolving Conflicts](#resolving-conflicts)) |
+| One device deletes a file another device edited | The edited file is kept |
+
+Syncs never overlap: if a sync is requested while another is running (for example on open, while you edit, and when you tap Sync), it waits its turn.
 
 ### Status Bar
 
@@ -171,26 +182,30 @@ The bottom-right corner shows the current sync state:
 
 | Indicator | Meaning |
 |---|---|
-| `✓ MultiSync` | All good, fully synced |
-| `↓ Syncing…` | Pulling from GitHub |
-| `↑ Syncing…` | Pushing to GitHub |
-| `⚠ Conflict` | Two devices edited the same file — action needed |
-| `✗ Sync Error` | Network or auth issue — hover for detail |
+| `✓ Git Sync` | All good, fully synced |
+| `↓ Syncing…` | Syncing (on open or on return) |
+| `↑ Syncing…` | Syncing your changes |
+| `⚠ Conflict` | Two devices edited the same lines — action needed |
+| `✗ Sync Error` | Network or auth issue — the detail is shown next to it |
 
 Click the status bar item to trigger an **immediate manual sync** at any time.
+
+Obsidian's mobile app has no status bar, so on phones and tablets background sync errors and conflicts are shown as notices instead (each error once, until a sync succeeds again).
 
 ### Manual Sync
 
 - Click the status bar item, **or**
-- Open the Command Palette (`Ctrl/Cmd + P`) → search **"MultiSync: Sync vault now"**
+- Open the Command Palette (`Ctrl/Cmd + P`) → search **"Git Sync: Sync vault now"**
 
 ---
 
 ## Resolving Conflicts
 
-A conflict happens when the **same file** is edited on two devices before either has synced.
+A conflict happens when the **same lines** of a note are changed on two devices before either has synced. Changes to different lines are merged automatically, and a file deleted on one device but edited on another is kept with the edit.
 
-When the plugin detects a conflict, a modal appears automatically:
+For attachments (images, PDFs) changed on both devices, both versions are kept: this device's under the original name and the other device's as `name (conflict YYYY-MM-DD).ext`.
+
+When you open Obsidian or sync manually and there's a conflict, a modal appears. If it comes up during background auto-sync, you get a notice instead; run **Sync vault now** to open the modal.
 
 ```
 ┌──────────────────────────────────────────────────┐
@@ -217,9 +232,7 @@ When the plugin detects a conflict, a modal appears automatically:
 | **Keep Theirs** | Use the remote version, discard local changes |
 | **Open in Editor** | Close modal, open the file — edit it manually, then sync again |
 
-Until every conflicted file is resolved, nothing is pushed and auto-sync stays paused (the status bar shows `⚠ Conflict`; click it to reopen the modal — the pending conflict survives an Obsidian restart). Once the last file is resolved, the merge is committed and pushed.
-
-> While a conflict is pending, the vault copy of a conflicted file contains Git conflict markers (`<<<<<<<`). Resolve through the modal rather than syncing by hand.
+Until every conflicted file is resolved, nothing is pushed and auto-sync stays paused (the status bar shows `⚠ Conflict`; click it to reopen the modal — the pending conflict survives an Obsidian restart). All other incoming changes are already in your vault, and a conflicted note keeps this device's version until you choose. Once the last file is resolved, the merge is committed and pushed.
 
 ---
 
@@ -234,7 +247,7 @@ Vault: "Research"         →  github.com/you/obsidian-research
 ```
 
 On each device:
-1. Open the vault in Obsidian. On a new device, first create an **empty** vault with the same name as the original — see [Adding Another Device](#adding-another-device-laptop-phone-tablet).
+1. Open the vault in Obsidian. On a new device, first create a vault with the same name as the original — see [Adding Another Device](#adding-another-device-laptop-phone-tablet).
 2. Go to **Settings → Git Sync** → connect your GitHub account.
 3. The plugin derives the repo name from the open vault's name and connects to that repo automatically.
 
@@ -246,24 +259,33 @@ On each device:
 |---|---|---|
 | **Auto-sync** | On | Automatically sync on file changes |
 | **Sync debounce** | 3000 ms | How long to wait after your last keystroke before syncing |
-| **Excluded patterns** | See below | Files/folders that will never be synced |
+| **Excluded patterns** | None | Extra files this device should not upload |
 
-### Default Excluded Patterns
+### Never Synced
 
+These are always left out, whatever the settings say:
+
+| Path | Why |
+|---|---|
+| `.obsidian/` (your config folder) | Per-device settings, themes and plugins, and this plugin's `data.json`, which holds your GitHub token |
+| `.trash/` | Obsidian's own trash |
+| `.git/` | The plugin's sync data |
+
+Hidden files and folders (names starting with `.`, such as `.DS_Store` or other plugins' data folders) aren't uploaded either, just as in earlier versions. If the repo already contains some, they're still downloaded.
+
+If another git tool put `.obsidian` into the repo, Git Sync leaves the repo's copy exactly as it is: it never uploads your settings over it and never downloads it over your device's own. To remove it from the repo, first update **every** device to 1.0.6 or later, then delete the folder on GitHub. A device still on an older version deletes its own `.obsidian` folder, including installed plugins, when the folder disappears from the repo. If the repo ever contained `data.json`, revoke the token (see [Privacy & Security](#privacy--security)), because it stays in the repo's history.
+
+### Excluded Patterns
+
+To keep more files from being uploaded, open **Settings → Git Sync → Excluded patterns** and add one pattern per line. `*` matches anything, and a folder name also covers everything inside it.
+
+Example — keep a `Private` folder and all PDFs on this device only:
 ```
-.obsidian/workspace
-.obsidian/workspace.json
-.obsidian/plugins/*/data.json
+Private
+*.pdf
 ```
 
-These are excluded because they change frequently, are device-specific, and don't need to be shared.
-
-To add more exclusions, open **Settings → Git Sync → Excluded patterns** and add one pattern per line. Wildcards (`*`) are supported.
-
-Example — exclude all files in a `Private` folder:
-```
-Private/*
-```
+Patterns apply to the device they're set on. They stop that device uploading those files; they never delete anything another device already synced.
 
 ---
 ## Troubleshooting
@@ -281,12 +303,15 @@ You clicked **Cancel** on the GitHub authorization page. Click **Connect GitHub*
 
 ### Files not appearing on second device
 1. Make sure you connected the **same GitHub account** on both devices.
-2. Check the status bar on both devices — both should show `✓ MultiSync`.
+2. Check the status bar on both devices — both should show `✓ Git Sync`.
 3. Trigger a manual sync on the device that has the new files (`Ctrl/Cmd + P` → "Sync vault now").
 4. Open **Settings → Git Sync** on both devices and compare the `github.com/<you>/obsidian-…` line. If they differ, the vault names don't match — see [Adding Another Device](#adding-another-device-laptop-phone-tablet).
 
-### "Connection failed: Your local changes to the following files would be overwritten by checkout"
-This is a `CheckoutConflictError`. The new device's vault already contains files at the same paths as files in the repo, so the first clone was refused. Move those notes out of the vault (or use a new empty vault with the same name), then connect again. If the settings page already shows you as connected, click **Disconnect** first, then **Connect GitHub**.
+### "Your local changes to the following files would be overwritten by checkout" or "Cannot read properties of null (reading 'startsWith')"
+Both came from versions before **1.0.6**, when a second device's vault already had files at the same paths as the repo (often `.obsidian/…`). Update the plugin to 1.0.6 or later. The next sync repairs the damaged setup on its own; if the settings page shows **Retry setup**, click it.
+
+### Files created on one device were deleted after syncing on another
+Versions before **1.0.6** could do this when two syncs overlapped or a sync was interrupted. Update to 1.0.6 or later. Deleted files are still in your repo's history: on GitHub, open the commit that removed them and restore them from the commit before it, or run `git checkout <commit>^ -- "<file>"` in a clone.
 
 ### Mobile — "Cannot sync"
 - Ensure your mobile device has an internet connection.
@@ -312,7 +337,7 @@ A: No. The plugin runs entirely on your device and connects directly to your own
 A: When both devices come online, the plugin detects the conflict and shows you the resolution modal.
 
 **Q: Can I use this with an existing vault that already has files?**  
-A: On the **first** device, yes: on first connection the plugin pushes all your existing files to the new GitHub repo. On **additional** devices, start from an empty vault with the same name instead — see [Adding Another Device](#adding-another-device-laptop-phone-tablet).
+A: Yes. On the **first** device the plugin pushes all your existing files to the new GitHub repo. On **additional** devices, existing notes are merged with the repo — see [Adding Another Device](#adding-another-device-laptop-phone-tablet).
 
 **Q: Does this work with Obsidian's built-in sync?**  
 A: It's designed to replace, not complement, Obsidian Sync. Using both at once is not recommended as they may conflict.
@@ -336,7 +361,7 @@ Git Sync makes network requests **only** to GitHub, and only to do what you ask:
 |---|---|
 | `github.com/login/device/code` and `github.com/login/oauth/access_token` | GitHub Device Flow login (shows you a code, then waits for you to approve it) |
 | `api.github.com` | Read your username, check whether the vault repo exists, and create it (private) |
-| `github.com/<you>/<repo>.git` (HTTPS) | Git fetch / push / clone of your vault's files |
+| `github.com/<you>/<repo>.git` (HTTPS) | Git fetch / push of your vault's files |
 
 No analytics, telemetry, or third-party servers are used. The plugin reads the list of files in your vault in order to sync them.
 
@@ -436,8 +461,9 @@ github-valut-sync/
 │   │   └── api.ts                # GitHub REST API wrapper (create repo, get user)
 │   ├── sync/
 │   │   ├── fs-adapter.ts         # Bridges Obsidian DataAdapter → isomorphic-git fs
-│   │   ├── git-sync.ts           # Core git operations: init / clone / pull / push
-│   │   ├── queue.ts              # Debounced sync queue with mutex (no race conditions)
+│   │   ├── git-sync.ts           # Sync engine: connect / commit / three-way merge / apply / push, all under one lock
+│   │   ├── paths.ts              # Which paths are never synced, and the user's exclude patterns
+│   │   ├── queue.ts              # Debounces auto-sync after edits
 │   │   └── conflict.ts           # Conflict diff summary helper
 │   └── ui/
 │       ├── settings-tab.ts       # Plugin settings page
@@ -492,7 +518,8 @@ Run `npm install` — a dependency may have been added. Then re-run `npm run bui
 
 **Key constraints:**
 - Never use `require('fs')` — always use the `fs-adapter` so mobile works.
-- Always pull before push — enforced in `git-sync.ts::sync()`.
+- Every git operation goes through a public `GitSync` method, which runs under the engine's lock, so syncs can never interleave.
+- Don't use isomorphic-git's `clone`, `merge` or `checkout` for syncing. `GitSync` merges trees and applies them to the vault itself, so the config folder is never touched, a file edited during a sync isn't overwritten, and the branch only moves after the vault has been updated.
 - Never rely on a Node global (`Buffer`, `process`) at runtime — mobile has none. `Buffer` is polyfilled by `src/buffer-shim.ts` (keep it the first import in `main.ts`); `process.env.CLIENT_ID` is replaced at build time by esbuild.
 - Release by tagging exactly the `manifest.json` version (no `v` prefix) and adding it to `versions.json`; the release workflow rejects mismatches.
 - Always use `requestUrl` from obsidian for HTTP — never `fetch` or `axios`.

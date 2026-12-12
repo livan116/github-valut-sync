@@ -1,6 +1,6 @@
 {
   "name": "obsidian-multisync",
-  "version": "1.0.5",
+  "version": "1.0.6",
   "description": "Sync Obsidian vaults across devices via GitHub",
   "main": "main.js",
   "scripts": {
@@ -9,6 +9,7 @@
   },
   "dependencies": {
     "buffer": "^6.0.3",
+    "diff3": "0.0.3",
     "isomorphic-git": "^1.44.14"
   },
   "devDependencies": {

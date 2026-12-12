@@ -1,66 +1,55 @@
-import { SYNC_DEBOUNCE_MS } from "../constants";
 import { GitSync } from "./git-sync";
-import { SyncResult, SyncStatus } from "../types";
+import { SyncResult } from "../types";
 
-type StatusCallback = (status: SyncStatus, detail?: string) => void;
+type ResultCallback = (result: SyncResult) => void;
 
+/**
+ * Debounces auto-sync: edits mark the vault dirty, and one sync runs once the
+ * user has paused for `delayMs`. The sync engine serialises all git work, so a
+ * sync requested while another is running simply waits its turn.
+ */
 export class SyncQueue {
-  private pendingFiles = new Set<string>();
+  private dirty = false;
   private debounceTimer: number | null = null;
   private running = false;
-  private gitSync: GitSync;
-  private onStatus: StatusCallback;
 
-  constructor(gitSync: GitSync, onStatus: StatusCallback) {
-    this.gitSync = gitSync;
-    this.onStatus = onStatus;
+  constructor(
+    private gitSync: GitSync,
+    private delayMs: () => number,
+    private onStart: () => void,
+    private onResult: ResultCallback
+  ) {}
+
+  /** Note a change and (re)start the debounce timer. */
+  enqueue(): void {
+    this.dirty = true;
+    if (this.debounceTimer !== null) window.clearTimeout(this.debounceTimer);
+    this.debounceTimer = window.setTimeout(() => void this.flush(), this.delayMs());
   }
 
-  /** Enqueue a changed file path. Debounces before triggering sync. */
-  enqueue(filepath: string): void {
-    this.pendingFiles.add(filepath);
-    if (this.debounceTimer) window.clearTimeout(this.debounceTimer);
-    this.debounceTimer = window.setTimeout(() => void this.flush(), SYNC_DEBOUNCE_MS);
-  }
-
-  /** Immediately drain the queue (used on vault close). */
-  async flushNow(): Promise<SyncResult | null> {
-    if (this.debounceTimer) {
+  /** Sync now if there are pending changes (app going to background / closing). */
+  async flushNow(): Promise<void> {
+    if (this.debounceTimer !== null) {
       window.clearTimeout(this.debounceTimer);
       this.debounceTimer = null;
     }
-    return this.flush();
+    await this.flush();
   }
 
-  private async flush(): Promise<SyncResult | null> {
-    if (this.running || this.pendingFiles.size === 0) return null;
+  private async flush(): Promise<void> {
+    this.debounceTimer = null;
+    if (this.running || !this.dirty) return;
 
     this.running = true;
-    const filesToSync = [...this.pendingFiles];
-    this.pendingFiles.clear();
-
+    this.dirty = false;
     try {
-      this.onStatus("pushing");
-      const result = await this.gitSync.sync(filesToSync);
-
-      if (result.conflictFiles.length > 0) {
-        this.onStatus("conflict");
-      } else if (result.success) {
-        this.onStatus("idle");
-      } else {
-        this.onStatus("error", result.error);
-      }
-
-      return result;
-    } catch (err) {
-      const msg = err instanceof Error ? err.message : String(err);
-      this.onStatus("error", msg);
-      return { success: false, conflictFiles: [], error: msg };
+      this.onStart();
+      this.onResult(await this.gitSync.sync());
     } finally {
       this.running = false;
-      // If more files arrived while we were syncing, flush again
-      if (this.pendingFiles.size > 0) {
-        window.setTimeout(() => void this.flush(), 500);
+      // Edits made while that sync was running need another pass.
+      if (this.dirty && this.debounceTimer === null) {
+        this.debounceTimer = window.setTimeout(() => void this.flush(), this.delayMs());
       }
     }
   }

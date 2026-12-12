@@ -1,19 +1,29 @@
 // MUST stay first: defines the global Buffer on mobile before anything else loads.
 import "./buffer-shim";
-import { Plugin, Notice, TFile, TFolder, TAbstractFile, FileSystemAdapter } from "obsidian";
-import { PluginSettings, DEFAULT_SETTINGS, defaultExcludePatterns, SyncStatus, ConflictFile } from "./types";
+import { Plugin, Notice, Platform, TAbstractFile, FileSystemAdapter } from "obsidian";
+import { PluginSettings, DEFAULT_SETTINGS, SyncStatus, ConflictFile, SyncResult } from "./types";
 import { MultiSyncSettingsTab } from "./ui/settings-tab";
 import { StatusBarItem } from "./ui/status-bar";
 import { ConflictModal } from "./ui/conflict-modal";
 import { GitSync } from "./sync/git-sync";
 import { SyncQueue } from "./sync/queue";
+import { makeExcludeMatcher, makeInternalMatcher } from "./sync/paths";
 import { repoExists, createRepo, vaultNameToRepoName } from "./github/api";
+
+/** How a sync was started; decides how loudly its result is reported. */
+type SyncTrigger = "manual" | "auto" | "open" | "resume";
+
+/** Sync again on returning to the app if the last sync is older than this. */
+const RESUME_SYNC_AFTER_MS = 60_000;
 
 export default class MultiSyncPlugin extends Plugin {
   settings!: PluginSettings;
   private statusBar!: StatusBarItem;
   private gitSync: GitSync | null = null;
   private syncQueue: SyncQueue | null = null;
+  private conflictModalOpen = false;
+  /** Last background error shown as a notice, so the same error is not repeated. */
+  private lastErrorNotice = "";
 
   async onload(): Promise<void> {
     await this.loadSettings();
@@ -23,92 +33,35 @@ export default class MultiSyncPlugin extends Plugin {
 
     this.addSettingTab(new MultiSyncSettingsTab(this.app, this));
 
-    // Keyboard command
     this.addCommand({
       id: "sync-now",
       name: "Sync vault now",
       callback: () => void this.triggerManualSync(),
     });
 
-    // Boot sync engine if already connected
-    if (
-      this.settings.githubToken &&
-      this.settings.githubUsername &&
-      this.settings.repoName
-    ) {
-      await this.bootSyncEngine();
+    if (this.settings.githubToken && this.settings.githubUsername && this.settings.repoName) {
+      this.bootSyncEngine();
     }
 
-    // Pull on open — wait for workspace to be ready
     this.app.workspace.onLayoutReady(() => {
-      void this.pullOnOpen();
+      // Registered only once the vault has loaded: before that, Obsidian fires a
+      // "create" event for every existing file, which queued a whole-vault sync
+      // on every start that raced the sync-on-open (issue #18).
+      this.registerVaultEvents();
+      void this.runSync("open");
     });
 
-    // Watch file changes for auto-sync
-    this.registerEvent(
-      this.app.vault.on("modify", (file: TAbstractFile) => {
-        if (!(file instanceof TFile)) return;
-        if (!this.syncQueue || !this.settings.autoSync) return;
-        if (this.isExcluded(file.path)) return;
-        this.syncQueue.enqueue(file.path);
-      })
-    );
-
-    this.registerEvent(
-      this.app.vault.on("create", (file: TAbstractFile) => {
-        if (!(file instanceof TFile)) return;
-        if (!this.syncQueue || !this.settings.autoSync) return;
-        if (this.isExcluded(file.path)) return;
-        this.syncQueue.enqueue(file.path);
-      })
-    );
-
-    this.registerEvent(
-      this.app.vault.on("delete", (file: TAbstractFile) => {
-        // Folders too: deleting a folder must trigger a sync so every file
-        // under it is removed from the repo (sync reconciles against the index).
-        if (!this.syncQueue || !this.settings.autoSync) return;
-        this.syncQueue.enqueue(file.path);
-      })
-    );
-
-    this.registerEvent(
-      this.app.vault.on("rename", (file: TAbstractFile, oldPath: string) => {
-        if (!this.syncQueue || !this.settings.autoSync) return;
-        // Old path disappeared (stages as a deletion) ...
-        this.syncQueue.enqueue(oldPath);
-        // ... and the new path(s) must be added, or the rename only deletes.
-        if (file instanceof TFile) {
-          if (!this.isExcluded(file.path)) this.syncQueue.enqueue(file.path);
-        } else if (file instanceof TFolder) {
-          const prefix = file.path + "/";
-          for (const f of this.app.vault.getFiles()) {
-            if (f.path.startsWith(prefix) && !this.isExcluded(f.path)) {
-              this.syncQueue.enqueue(f.path);
-            }
-          }
-        }
-      })
-    );
-  }
-
-  private async pullOnOpen(): Promise<void> {
-    if (!this.gitSync) return;
-    this.setStatus("pulling");
-    try {
-      const conflicts = await this.gitSync.pull();
-      if (conflicts.length > 0) {
-        this.setStatus("conflict");
-        this.showConflictModal(conflicts);
-      } else {
-        this.setStatus("idle");
+    // Mobile apps are mostly suspended and resumed rather than closed, so sync
+    // pending edits when leaving and pick up other devices' changes on return.
+    const doc = activeDocument; // the main window's document at load time
+    this.registerDomEvent(doc, "visibilitychange", () => {
+      if (!this.syncQueue) return;
+      if (doc.visibilityState === "hidden") {
+        void this.syncQueue.flushNow();
+      } else if (Date.now() - this.settings.lastSyncTime > RESUME_SYNC_AFTER_MS) {
+        void this.runSync("resume");
       }
-    } catch (err) {
-      // Pull errors on open are non-fatal (e.g. offline) — just show error state
-      const msg = err instanceof Error ? err.message : String(err);
-      this.setStatus("error", "Pull failed on open");
-      console.error("Git Sync: pull on open failed:", msg);
-    }
+    });
   }
 
   onunload(): void {
@@ -118,20 +71,31 @@ export default class MultiSyncPlugin extends Plugin {
     }
   }
 
+  private registerVaultEvents(): void {
+    const changed = (file: TAbstractFile) => {
+      if (!this.syncQueue || !this.settings.autoSync) return;
+      if (this.isInternalPath(file.path)) return;
+      this.syncQueue.enqueue();
+    };
+    this.registerEvent(this.app.vault.on("create", changed));
+    this.registerEvent(this.app.vault.on("modify", changed));
+    this.registerEvent(this.app.vault.on("delete", changed));
+    this.registerEvent(this.app.vault.on("rename", changed));
+  }
+
   /** Vault root on desktop; empty string on mobile, where the adapter has no filesystem path. */
   private getVaultPath(): string {
     const adapter = this.app.vault.adapter;
     return adapter instanceof FileSystemAdapter ? adapter.getBasePath() : "";
   }
 
+  private isInternalPath(path: string): boolean {
+    return makeInternalMatcher(this.app.vault.configDir)(path);
+  }
+
   async loadSettings(): Promise<void> {
     const saved = ((await this.loadData()) ?? {}) as Partial<PluginSettings>;
-    this.settings = Object.assign(
-      {},
-      DEFAULT_SETTINGS,
-      { excludePatterns: defaultExcludePatterns(this.app.vault.configDir) },
-      saved
-    );
+    this.settings = Object.assign({}, DEFAULT_SETTINGS, saved);
   }
 
   async saveSettings(): Promise<void> {
@@ -142,148 +106,153 @@ export default class MultiSyncPlugin extends Plugin {
     this.statusBar.set(status, detail);
   }
 
+  /** True once the vault is linked to a repo and the sync engine is running. */
+  isSyncReady(): boolean {
+    return this.gitSync !== null;
+  }
+
+  private createGitSync(repoName: string): GitSync {
+    return new GitSync(
+      this.app.vault.adapter,
+      this.getVaultPath(),
+      this.settings.githubToken,
+      this.settings.githubUsername,
+      repoName,
+      makeInternalMatcher(this.app.vault.configDir),
+      // Read the patterns on every check so edits in settings apply immediately.
+      (path) => makeExcludeMatcher(this.settings.excludePatterns)(path)
+    );
+  }
+
   /**
-   * Called after the user connects their GitHub account.
-   * Determines whether to clone (existing repo) or init+push (new repo).
+   * Link this vault to its GitHub repo: create the repo if needed, then join
+   * it. Safe to run again after a failure (the settings tab offers a retry).
    */
-  async initializeRepo(token: string, username: string): Promise<void> {
+  async initializeRepo(): Promise<void> {
+    const { githubToken: token, githubUsername: username } = this.settings;
     this.setStatus("connecting");
 
     const vaultName = this.app.vault.getName();
-    const repoName  = vaultNameToRepoName(vaultName);
-    this.settings.repoName = repoName;
+    const repoName = vaultNameToRepoName(vaultName);
 
-    const adapter = this.app.vault.adapter;
-    const vaultPath = this.getVaultPath();
-
-    const sync = new GitSync(adapter, vaultPath, token, username, repoName);
-
-    const exists      = await repoExists(token, username, repoName);
-    const alreadyInit = await sync.isInitialized();
-
-    const allFiles = () =>
-      this.app.vault
-        .getFiles()
-        .map((f) => f.path)
-        .filter((p) => !this.isExcluded(p));
-
-    if (!exists) {
-      // Brand-new vault — create repo and push everything
+    if (!(await repoExists(token, username, repoName))) {
       await createRepo(token, repoName, `Obsidian vault: ${vaultName}`);
-      await sync.initAndPush(allFiles());
-      new Notice(`Created private repo: ${username}/${repoName}`);
-    } else if (!alreadyInit) {
-      // Repo exists remotely, this is a new device — clone it.
-      // clone() returns false when the remote is empty (a previous initAndPush
-      // created the repo but never pushed any commits). In that case fall back
-      // to initAndPush so we establish the local branch and push.
-      const cloneHadCommits = await sync.clone();
-      if (!cloneHadCommits) {
-        await sync.initAndPush(allFiles());
-        new Notice(`Initialised repo: ${username}/${repoName}`);
-      } else {
-        new Notice(`Cloned repo: ${username}/${repoName}`);
-      }
-    } else {
-      // Already initialised locally — ensure remote URL is current, then reconnect.
-      // Also handles the case where a previous push was interrupted (local branch
-      // exists but remote is empty): ensureLocalBranch will push on next sync.
-      new Notice(`Reconnected to: ${username}/${repoName}`);
     }
 
-    this.settings.lastSyncTime = Date.now();
+    const sync = this.createGitSync(repoName);
+    const outcome = await sync.connect();
+
+    // Only now is the vault really linked.
+    this.settings.repoName = repoName;
     await this.saveSettings();
-    await this.bootSyncEngine();
+    this.bootSyncEngine(sync);
+
+    const verb = { published: "Created", joined: "Joined", reconnected: "Reconnected to" }[outcome];
+    new Notice(`${verb} ${username}/${repoName}. Syncing…`);
+    await this.runSync("manual");
+  }
+
+  /** Forget the GitHub account on this device (the repo and the vault are untouched). */
+  async disconnect(): Promise<void> {
+    this.gitSync = null;
+    this.syncQueue = null;
+    this.settings.githubToken = "";
+    this.settings.githubUsername = "";
+    this.settings.repoName = "";
+    await this.saveSettings();
     this.setStatus("idle");
   }
 
-  async bootSyncEngine(): Promise<void> {
-    const { githubToken, githubUsername, repoName } = this.settings;
-    if (!githubToken || !githubUsername || !repoName) return;
-
-    const adapter = this.app.vault.adapter;
-    const vaultPath = this.getVaultPath();
-
-    this.gitSync = new GitSync(
-      adapter,
-      vaultPath,
-      githubToken,
-      githubUsername,
-      repoName
+  bootSyncEngine(existing?: GitSync): void {
+    this.gitSync = existing ?? this.createGitSync(this.settings.repoName);
+    this.syncQueue = new SyncQueue(
+      this.gitSync,
+      () => this.settings.syncIntervalMs,
+      () => this.setStatus("pushing"),
+      (result) => void this.report(result, "auto")
     );
-
-    this.syncQueue = new SyncQueue(this.gitSync, (status, detail) => {
-      this.setStatus(status, detail);
-      if (status === "idle") {
-        this.settings.lastSyncTime = Date.now();
-        void this.saveSettings();
-      }
-    });
   }
 
   async triggerManualSync(): Promise<void> {
     if (!this.gitSync) {
-      new Notice(
-        "MultiSync: not connected. Please connect your GitHub account in settings."
-      );
+      new Notice("Git Sync: not connected. Connect your GitHub account in the plugin settings.");
+      return;
+    }
+    await this.runSync("manual");
+  }
+
+  private async runSync(trigger: SyncTrigger): Promise<void> {
+    if (!this.gitSync) return;
+    this.setStatus(trigger === "manual" ? "pushing" : "pulling");
+    await this.report(await this.gitSync.sync(), trigger);
+  }
+
+  /**
+   * Show the outcome of a sync. Obsidian mobile has no status bar, so
+   * background problems are also shown as notices there; before, a failing
+   * auto-sync on a phone was completely silent (issue #18).
+   */
+  private async report(result: SyncResult, trigger: SyncTrigger): Promise<void> {
+    if (result.conflictFiles.length > 0) {
+      this.setStatus("conflict");
+      if (trigger === "auto") {
+        new Notice(
+          `Git Sync paused: ${result.conflictFiles.length} file(s) changed on two devices. ` +
+          "Run “Sync vault now” to choose which version to keep."
+        );
+      } else {
+        this.showConflictModal(result.conflictFiles);
+      }
       return;
     }
 
-    this.setStatus("pulling");
-    try {
-      const allFiles = this.app.vault
-        .getFiles()
-        .map((f) => f.path)
-        .filter((p) => !this.isExcluded(p));
-
-      const result = await this.gitSync.sync(allFiles);
-
-      if (result.conflictFiles.length > 0) {
-        this.setStatus("conflict");
-        this.showConflictModal(result.conflictFiles);
-      } else if (result.success) {
-        this.settings.lastSyncTime = Date.now();
-        await this.saveSettings();
-        this.setStatus("idle");
-        new Notice("Vault synced successfully.");
-      } else {
-        this.setStatus("error", result.error);
-        new Notice(`Sync error: ${result.error}`);
-      }
-    } catch (err) {
-      const msg = err instanceof Error ? err.message : String(err);
-      this.setStatus("error", msg);
-      new Notice(`Sync failed: ${msg}`);
+    if (result.success) {
+      this.lastErrorNotice = "";
+      this.settings.lastSyncTime = Date.now();
+      await this.saveSettings();
+      this.setStatus("idle");
+      if (trigger === "manual") new Notice("Vault synced.");
+      return;
     }
+
+    const msg = result.error ?? "unknown error";
+    this.setStatus("error", msg);
+    if (trigger === "manual" || (Platform.isMobile && msg !== this.lastErrorNotice)) {
+      new Notice(`Git Sync error: ${msg}`);
+      this.lastErrorNotice = msg;
+    }
+    console.error(`Git Sync (${trigger}):`, msg);
   }
 
   private showConflictModal(conflicts: ConflictFile[]): void {
-    new ConflictModal(
-      this.app,
-      conflicts,
-      async (filepath, resolved) => {
-        try {
-          const remaining = await this.gitSync!.resolveConflict(filepath, resolved);
-          if (remaining === 0) {
-            this.settings.lastSyncTime = Date.now();
-            await this.saveSettings();
-            this.setStatus("idle");
-          }
-        } catch (err) {
-          const msg = err instanceof Error ? err.message : String(err);
-          this.setStatus("error", msg);
-          new Notice(`Could not resolve conflict: ${msg}`);
+    if (this.conflictModalOpen) return;
+    this.conflictModalOpen = true;
+    let queued: ConflictFile[] | null = null;
+    const modal = new ConflictModal(this.app, conflicts, async (filepath, resolved) => {
+      if (!this.gitSync) return;
+      try {
+        const { remaining, newConflicts } = await this.gitSync.resolveConflict(filepath, resolved);
+        if (remaining > 0) return;
+        if (newConflicts.length > 0) {
+          // Another device changed the same files again meanwhile: ask again
+          // once this dialog has closed.
+          queued = newConflicts;
+          return;
         }
+        this.settings.lastSyncTime = Date.now();
+        await this.saveSettings();
+        this.setStatus("idle");
+        new Notice("Conflicts resolved and vault synced.");
+      } catch (err) {
+        const msg = err instanceof Error ? err.message : String(err);
+        this.setStatus("error", msg);
+        new Notice(`Could not resolve conflict: ${msg}`);
       }
-    ).open();
-  }
-
-  private isExcluded(filepath: string): boolean {
-    return this.settings.excludePatterns.some((pattern) => {
-      // Convert simple glob pattern (supports *) to regex
-      const escaped = pattern.replace(/[.+^${}()|[\]\\]/g, "\\$&");
-      const regexStr = escaped.replace(/\*/g, ".*");
-      return new RegExp(`^${regexStr}$`).test(filepath);
     });
+    modal.onClosed = () => {
+      this.conflictModalOpen = false;
+      if (queued) this.showConflictModal(queued);
+    };
+    modal.open();
   }
 }

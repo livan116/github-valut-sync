@@ -29,24 +29,36 @@ export class MultiSyncSettingsTab extends PluginSettingTab {
             .setButtonText("Disconnect")
             .setWarning()
             .onClick(async () => {
-              settings.githubToken = "";
-              settings.githubUsername = "";
-              settings.repoName = "";
-              await this.plugin.saveSettings();
+              await this.plugin.disconnect();
               this.display();
               new Notice("Disconnected from GitHub.");
             })
         );
 
-      new Setting(containerEl)
-        .setName("Vault repo")
-        .setDesc(`github.com/${settings.githubUsername}/${settings.repoName}`);
+      if (this.plugin.isSyncReady()) {
+        new Setting(containerEl)
+          .setName("Vault repo")
+          .setDesc(`github.com/${settings.githubUsername}/${settings.repoName}`);
+      } else {
+        // Signed in, but linking the vault to its repo did not finish.
+        new Setting(containerEl)
+          .setName("Vault repo")
+          .setDesc("Setup did not finish, so this vault is not syncing yet.")
+          .addButton((btn) =>
+            btn
+              .setButtonText("Retry setup")
+              .setCta()
+              .onClick(async () => {
+                await this.runSetup(btn);
+              })
+          );
+      }
     } else {
       // Disconnected state
       new Setting(containerEl)
         .setName("Connect GitHub account")
         .setDesc(
-          "Authorise MultiSync to access your private repos. Opens a browser window."
+          "Authorise Git Sync to access your private repos. Opens a browser window."
         )
         .addButton((btn) => {
           btn
@@ -87,7 +99,10 @@ export class MultiSyncSettingsTab extends PluginSettingTab {
 
     new Setting(containerEl)
       .setName("Excluded patterns")
-      .setDesc("One pattern per line. These files will never be synced.")
+      .setDesc(
+        "Extra files this device should not upload, one pattern per line " +
+        `(* matches anything, e.g. private/* or *.pdf). The ${this.app.vault.configDir} folder is never synced.`
+      )
       .addTextArea((ta) =>
         ta
           .setValue(settings.excludePatterns.join("\n"))
@@ -165,17 +180,12 @@ export class MultiSyncSettingsTab extends PluginSettingTab {
 
       modal.remove();
 
-      // Get user info
+      // Get user info. The sign-in is saved straight away so a failed repo
+      // setup can be retried without signing in again.
       const user = await getAuthenticatedUser(token);
       this.plugin.settings.githubToken    = token;
       this.plugin.settings.githubUsername = user.login;
-
-      // Initialise the repo
-      await this.plugin.initializeRepo(token, user.login);
-
       await this.plugin.saveSettings();
-      new Notice(`Connected as @${user.login}. Vault syncing started!`);
-      this.display();
     } catch (err) {
       const msg = err instanceof Error ? err.message : String(err);
       // Remove the code panel if it's still visible
@@ -183,6 +193,23 @@ export class MultiSyncSettingsTab extends PluginSettingTab {
       new Notice(`Connection failed: ${msg}`);
       btn.setButtonText("Connect GitHub");
       btn.buttonEl.disabled = false;
+      return;
     }
+
+    await this.runSetup(btn);
+  }
+
+  /** Link the vault to its repo; on failure the tab shows a retry button. */
+  private async runSetup(btn: ButtonComponent): Promise<void> {
+    btn.setButtonText("Setting up…");
+    btn.buttonEl.disabled = true;
+    try {
+      await this.plugin.initializeRepo();
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : String(err);
+      this.plugin.setStatus("error", msg);
+      new Notice(`Setup failed: ${msg}`);
+    }
+    this.display();
   }
 }

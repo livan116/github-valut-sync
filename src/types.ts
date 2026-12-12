@@ -4,7 +4,7 @@ export interface PluginSettings {
   repoName: string;              // e.g. "obsidian-my-vault"
   autoSync: boolean;             // auto-sync on file changes
   syncIntervalMs: number;        // debounce window
-  excludePatterns: string[];     // glob patterns to ignore (e.g. ".obsidian/workspace")
+  excludePatterns: string[];     // extra glob patterns never uploaded from this device (e.g. "private/*")
   lastSyncTime: number;          // unix timestamp of last successful sync
   commitMessageTemplate: string; // e.g. "sync: {{datetime}}"
 }
@@ -15,23 +15,10 @@ export const DEFAULT_SETTINGS: PluginSettings = {
   repoName: "",
   autoSync: true,
   syncIntervalMs: 3000,
-  excludePatterns: [], // filled from defaultExcludePatterns(configDir) in loadSettings
+  excludePatterns: [], // the config folder, .trash and .git are always excluded (see sync/paths.ts)
   lastSyncTime: 0,
   commitMessageTemplate: "sync: {{datetime}}",
 };
-
-/**
- * Default exclusions. The config folder is user-configurable in Obsidian, so it is
- * passed in (Vault#configDir) rather than hard-coded. The data.json pattern keeps
- * the stored GitHub token out of the repo — do not remove it.
- */
-export function defaultExcludePatterns(configDir: string): string[] {
-  return [
-    `${configDir}/workspace`,
-    `${configDir}/workspace.json`,
-    `${configDir}/plugins/*/data.json`,
-  ];
-}
 
 export interface DeviceFlowResponse {
   device_code: string;
